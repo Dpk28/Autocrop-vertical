@@ -6,6 +6,7 @@ from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 from ultralytics import YOLO
 import os
+import numpy as np
 from tqdm import tqdm
 
 # --- Constants ---
@@ -51,11 +52,26 @@ def analyze_scene_content(video_path, scene_start_time, scene_end_time):
                 person_box = [x1, y1, x2, y2]
                 
                 person_roi_gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-                faces = face_cascade.detectMultiScale(person_roi_gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+                faces = face_cascade.detectMultiScale(
+                    person_roi_gray, 
+                    scaleFactor=1.05,  # More sensitive scaling
+                    minNeighbors=3,    # Lower neighbor requirement for better detection
+                    minSize=(20, 20),  # Smaller minimum size
+                    maxSize=(300, 300), # Maximum size limit
+                    flags=cv2.CASCADE_SCALE_IMAGE
+                )
                 
                 face_box = None
                 if len(faces) > 0:
-                    fx, fy, fw, fh = faces[0]
+                    # If multiple faces, use the largest one (most likely to be the main subject)
+                    if len(faces) > 1:
+                        areas = [w * h for x, y, w, h in faces]
+                        largest_face_idx = areas.index(max(areas))
+                        fx, fy, fw, fh = faces[largest_face_idx]
+                    else:
+                        fx, fy, fw, fh = faces[0]
+                    
+                    # Convert relative coordinates to absolute frame coordinates
                     face_box = [x1 + fx, y1 + fy, x1 + fx + fw, y1 + fy + fh]
 
                 detected_objects.append({'person_box': person_box, 'face_box': face_box})
@@ -65,11 +81,10 @@ def analyze_scene_content(video_path, scene_start_time, scene_end_time):
 
 
 def detect_scenes(video_path):
-    from scenedetect import open_video
     video = open_video(video_path)
     scene_manager = SceneManager()
     scene_manager.add_detector(ContentDetector())
-    scene_manager.detect_scenes(video)
+    scene_manager.detect_scenes(video=video)
     scene_list = scene_manager.get_scene_list()
     fps = video.frame_rate
     return scene_list, fps
@@ -83,37 +98,115 @@ def get_enclosing_box(boxes):
     max_y = max(box[3] for box in boxes)
     return [min_x, min_y, max_x, max_y]
 
+def get_optimal_target_box(scene_analysis):
+    """
+    Select the best target box for cropping, prioritizing faces and ensuring full visibility.
+    """
+    if not scene_analysis:
+        return None
+    
+    # For single person, always prioritize face if detected
+    if len(scene_analysis) == 1:
+        person_data = scene_analysis[0]
+        face_box = person_data['face_box']
+        person_box = person_data['person_box']
+        
+        if face_box:
+            # Always use face box for single person - crop calculation will handle boundaries
+            return face_box
+        else:
+            return person_box
+    
+    # For multiple people, check if we can focus on faces
+    faces_detected = [obj for obj in scene_analysis if obj['face_box'] is not None]
+    
+    if len(faces_detected) == 1:
+        # Single face among multiple people - focus on the face
+        return faces_detected[0]['face_box']
+    elif len(faces_detected) > 1:
+        # Multiple faces - create encompassing box around all faces
+        face_boxes = [obj['face_box'] for obj in faces_detected]
+        return get_enclosing_box(face_boxes)
+    else:
+        # No faces detected - use person boxes
+        person_boxes = [obj['person_box'] for obj in scene_analysis]
+        return get_enclosing_box(person_boxes)
+
 def decide_cropping_strategy(scene_analysis, frame_height):
     num_people = len(scene_analysis)
     if num_people == 0:
         return 'LETTERBOX', None
-    if num_people == 1:
-        target_box = scene_analysis[0]['face_box'] or scene_analysis[0]['person_box']
-        return 'TRACK', target_box
-    person_boxes = [obj['person_box'] for obj in scene_analysis]
-    group_box = get_enclosing_box(person_boxes)
-    group_width = group_box[2] - group_box[0]
+    
+    target_box = get_optimal_target_box(scene_analysis)
+    if not target_box:
+        return 'LETTERBOX', None
+    
+    # Check if target fits in crop width
+    target_width = target_box[2] - target_box[0]
     max_width_for_crop = frame_height * ASPECT_RATIO
-    if group_width < max_width_for_crop:
-        return 'TRACK', group_box
+    
+    if target_width < max_width_for_crop:
+        return 'TRACK', target_box
     else:
         return 'LETTERBOX', None
 
 def calculate_crop_box(target_box, frame_width, frame_height):
+    """
+    Calculate crop box ensuring the target is perfectly centered in the final crop.
+    """
+    # Calculate target center
     target_center_x = (target_box[0] + target_box[2]) / 2
+    
+    # Calculate crop dimensions
     crop_height = frame_height
     crop_width = int(crop_height * ASPECT_RATIO)
-    x1 = int(target_center_x - crop_width / 2)
-    y1 = 0
-    x2 = int(target_center_x + crop_width / 2)
-    y2 = frame_height
+    
+    # Ensure crop width is even for video encoding compatibility
+    if crop_width % 2 != 0:
+        crop_width += 1
+    
+    # Calculate ideal crop boundaries centered on target
+    half_crop_width = crop_width / 2
+    ideal_x1 = target_center_x - half_crop_width
+    ideal_x2 = target_center_x + half_crop_width
+    
+    # Adjust for frame boundaries while keeping target centered
+    x1 = ideal_x1
+    x2 = ideal_x2
+    
+    # If crop goes beyond left boundary
     if x1 < 0:
         x1 = 0
         x2 = crop_width
+    
+    # If crop goes beyond right boundary
     if x2 > frame_width:
         x2 = frame_width
         x1 = frame_width - crop_width
-    return x1, y1, x2, y2
+    
+    # Ensure we don't go negative after right boundary adjustment
+    if x1 < 0:
+        x1 = 0
+        x2 = min(frame_width, crop_width)
+    
+    # Final verification: ensure target is fully within crop bounds
+    target_left = target_box[0]
+    target_right = target_box[2]
+    
+    # If target extends beyond crop, recenter on target
+    if target_left < x1 or target_right > x2:
+        # Use target center as absolute priority
+        x1 = max(0, target_center_x - half_crop_width)
+        x2 = min(frame_width, target_center_x + half_crop_width)
+        
+        # Adjust if we hit boundaries
+        if x2 - x1 < crop_width:
+            if x1 == 0:
+                x2 = min(frame_width, crop_width)
+            elif x2 == frame_width:
+                x1 = max(0, frame_width - crop_width)
+    
+    return int(x1), 0, int(x2), frame_height
 
 def get_video_resolution(video_path):
     cap = cv2.VideoCapture(video_path)
@@ -124,118 +217,59 @@ def get_video_resolution(video_path):
     cap.release()
     return width, height
 
-def parse_time_to_seconds(time_str):
-    """Convert time string to seconds. Accepts HH:MM:SS format or plain seconds."""
-    if not time_str:
-        return None
-    
-    if ':' in time_str:
-        parts = time_str.split(':')
-        if len(parts) == 3:
-            hours, minutes, seconds = parts
-            return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-        elif len(parts) == 2:
-            minutes, seconds = parts
-            return int(minutes) * 60 + float(seconds)
-    else:
-        return float(time_str)
-
-def get_global_strategy(scenes_analysis):
-    """Determine the best global strategy for the entire video."""
-    track_count = sum(1 for scene in scenes_analysis if scene['strategy'] == 'TRACK')
-    letterbox_count = len(scenes_analysis) - track_count
-    
-    if track_count > letterbox_count:
-        # Find the most common crop area for TRACK scenes
-        track_scenes = [scene for scene in scenes_analysis if scene['strategy'] == 'TRACK']
-        if track_scenes:
-            # Use the crop box from the longest scene or first scene as representative
-            return 'TRACK', track_scenes[0]['target_box']
-    
-    return 'LETTERBOX', None
-
-def build_ffmpeg_filter(scenes_analysis, original_width, original_height, output_width, output_height):
-    """Build FFmpeg video filter based on scene analysis."""
-    global_strategy, global_target_box = get_global_strategy(scenes_analysis)
-    
-    if global_strategy == 'TRACK' and global_target_box:
-        crop_box = calculate_crop_box(global_target_box, original_width, original_height)
-        x1, y1, x2, y2 = crop_box
-        crop_width = x2 - x1
-        crop_height = y2 - y1
-        
-        filter_str = f"crop={crop_width}:{crop_height}:{x1}:{y1},scale={output_width}:{output_height}"
-    else:
-        # LETTERBOX strategy
-        scale_factor = output_width / original_width
-        scaled_height = int(original_height * scale_factor)
-        pad_height = output_height - scaled_height
-        pad_top = pad_height // 2
-        
-        filter_str = f"scale={output_width}:{scaled_height},pad={output_width}:{output_height}:0:{pad_top}:black"
-    
-    return filter_str
-
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Smartly crops a horizontal video into a vertical one.")
     parser.add_argument('-i', '--input', type=str, required=True, help="Path to the input video file.")
     parser.add_argument('-o', '--output', type=str, required=True, help="Path to the output video file.")
-    parser.add_argument('-s', '--start', type=str, help="Start time in format HH:MM:SS or seconds (e.g., '00:01:30' or '90')")
-    parser.add_argument('-e', '--end', type=str, help="End time in format HH:MM:SS or seconds (e.g., '00:03:45' or '225')")
+    parser.add_argument('-s', '--start', type=str, required=True, help="Start time in format HH:MM:SS or seconds.")
+    parser.add_argument('-e', '--end', type=str, required=True, help="End time in format HH:MM:SS or seconds.")
     args = parser.parse_args()
 
     script_start_time = time.time()
 
     input_video = args.input
     final_output_video = args.output
+    start_time = args.start
+    end_time = args.end
     
-    # Parse time range arguments
-    start_time_seconds = parse_time_to_seconds(args.start)
-    end_time_seconds = parse_time_to_seconds(args.end)
+    # Define temporary file paths based on the output name
+    base_name = os.path.splitext(final_output_video)[0]
+    temp_cropped_input = f"{base_name}_temp_input.mp4"
+    temp_video_output = f"{base_name}_temp_video.mp4"
+    temp_audio_output = f"{base_name}_temp_audio.aac"
     
-    # Clean up previous output file if it exists
-    if os.path.exists(final_output_video): 
-        os.remove(final_output_video)
-    
-    # Display time range info if specified
-    if start_time_seconds is not None or end_time_seconds is not None:
-        print(f"🕐 Processing time range: {args.start or 'start'} to {args.end or 'end'}")
+    # Clean up previous temp files if they exist
+    if os.path.exists(temp_cropped_input): os.remove(temp_cropped_input)
+    if os.path.exists(temp_video_output): os.remove(temp_video_output)
+    if os.path.exists(temp_audio_output): os.remove(temp_audio_output)
+    if os.path.exists(final_output_video): os.remove(final_output_video)
+
+    # Extract the specified time range from the original video
+    print(f"🎬 Step 0: Extracting time range {start_time} to {end_time}...")
+    step_start_time = time.time()
+    extract_command = [
+        'ffmpeg', '-y', '-ss', start_time, '-i', input_video, '-to', end_time,
+        '-c:v', 'libx264', '-c:a', 'aac', '-avoid_negative_ts', 'make_zero',
+        temp_cropped_input
+    ]
+    try:
+        subprocess.run(extract_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        step_end_time = time.time()
+        print(f"✅ Time range extracted in {step_end_time - step_start_time:.2f}s.")
+        # Use the extracted video as input for the rest of the processing
+        input_video = temp_cropped_input
+    except subprocess.CalledProcessError as e:
+        print("\n❌ Time range extraction failed.")
+        print("Stderr:", e.stderr.decode())
+        exit()
 
     print("🎬 Step 1: Detecting scenes...")
     step_start_time = time.time()
-    all_scenes, fps = detect_scenes(input_video)
+    scenes, fps = detect_scenes(input_video)
     step_end_time = time.time()
     
-    if not all_scenes:
-        print("❌ No scenes were detected. Aborting.")
-        exit()
-    
-    # Filter scenes based on time range if specified
-    scenes = []
-    for start, end in all_scenes:
-        scene_start_sec = start.get_seconds()
-        scene_end_sec = end.get_seconds()
-        
-        # Check if scene overlaps with specified time range
-        if start_time_seconds is not None and scene_end_sec < start_time_seconds:
-            continue
-        if end_time_seconds is not None and scene_start_sec > end_time_seconds:
-            continue
-            
-        # Adjust scene boundaries to time range
-        if start_time_seconds is not None and scene_start_sec < start_time_seconds:
-            # Create new timecode for adjusted start
-            from scenedetect import FrameTimecode
-            start = FrameTimecode(start_time_seconds, fps=fps)
-        if end_time_seconds is not None and scene_end_sec > end_time_seconds:
-            # Create new timecode for adjusted end
-            from scenedetect import FrameTimecode
-            end = FrameTimecode(end_time_seconds, fps=fps)
-            
-        scenes.append((start, end))
-    
     if not scenes:
-        print("❌ No scenes found in the specified time range. Aborting.")
+        print("❌ No scenes were detected. Aborting.")
         exit()
     
     print(f"✅ Found {len(scenes)} scenes in {step_end_time - step_start_time:.2f}s. Here is the breakdown:")
@@ -259,13 +293,10 @@ if __name__ == '__main__':
         scenes_analysis.append({
             'start_frame': start_time.get_frames(),
             'end_frame': end_time.get_frames(),
-            'start_time': start_time,
-            'end_time': end_time,
             'analysis': analysis,
             'strategy': strategy,
             'target_box': target_box
         })
-    print(scenes_analysis)
     step_end_time = time.time()
     print(f"✅ Scene analysis complete in {step_end_time - step_start_time:.2f}s.")
 
@@ -277,73 +308,100 @@ if __name__ == '__main__':
         end_time = scenes[i][1].get_timecode()
         print(f"  - Scene {i+1} ({start_time} -> {end_time}): Found {num_people} person(s). Strategy: {strategy}")
 
-    print("\n🎯 Step 4: Determining global processing strategy...")
-    global_strategy, global_target_box = get_global_strategy(scenes_analysis)
-    print(f"✅ Using global strategy: {global_strategy}")
-    
-    print("\n✂️ Step 5: Processing video with FFmpeg (maintains perfect audio sync)...")
+    print("\n✂️ Step 4: Processing video frames...")
     step_start_time = time.time()
     
-    # Build video filter based on analysis
-    video_filter = build_ffmpeg_filter(scenes_analysis, original_width, original_height, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    command = [
+        'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
+        '-s', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}', '-pix_fmt', 'bgr24',
+        '-r', str(fps), '-i', '-', '-c:v', 'libx264',
+        '-preset', 'fast', '-crf', '23', '-an', temp_video_output
+    ]
+
+    ffmpeg_process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    cap = cv2.VideoCapture(input_video)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     
-    # Build FFmpeg command with time range and audio sync
-    ffmpeg_command = ['ffmpeg', '-y']
+    frame_number = 0
+    current_scene_index = 0
     
-    # Add time range if specified
-    if start_time_seconds is not None:
-        ffmpeg_command.extend(['-ss', str(start_time_seconds)])
+    with tqdm(total=total_frames, desc="Applying Plan") as pbar:
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if current_scene_index < len(scenes_analysis) - 1 and \
+               frame_number >= scenes_analysis[current_scene_index + 1]['start_frame']:
+                current_scene_index += 1
+
+            scene_data = scenes_analysis[current_scene_index]
+            strategy = scene_data['strategy']
+            target_box = scene_data['target_box']
+
+            if strategy == 'TRACK':
+                crop_box = calculate_crop_box(target_box, original_width, original_height)
+                processed_frame = frame[crop_box[1]:crop_box[3], crop_box[0]:crop_box[2]]
+                output_frame = cv2.resize(processed_frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT))
+            else: # LETTERBOX
+                scale_factor = OUTPUT_WIDTH / original_width
+                scaled_height = int(original_height * scale_factor)
+                scaled_frame = cv2.resize(frame, (OUTPUT_WIDTH, scaled_height))
+                
+                output_frame = np.zeros((OUTPUT_HEIGHT, OUTPUT_WIDTH, 3), dtype=np.uint8)
+                y_offset = (OUTPUT_HEIGHT - scaled_height) // 2
+                output_frame[y_offset:y_offset + scaled_height, :] = scaled_frame
+            
+            ffmpeg_process.stdin.write(output_frame.tobytes())
+            frame_number += 1
+            pbar.update(1)
     
-    ffmpeg_command.extend(['-i', input_video])
-    
-    if end_time_seconds is not None and start_time_seconds is not None:
-        duration = end_time_seconds - start_time_seconds
-        ffmpeg_command.extend(['-t', str(duration)])
-    elif end_time_seconds is not None:
-        ffmpeg_command.extend(['-t', str(end_time_seconds)])
-    
-    # Add video processing with filter
-    ffmpeg_command.extend([
-        '-vf', video_filter,
-        '-c:v', 'libx264',
-        '-preset', 'fast',
-        '-crf', '23',
-        '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac',
-        '-b:a', '192k',
-        final_output_video
-    ])
-    
-    try:
-        # Run FFmpeg with progress monitoring
-        process = subprocess.Popen(
-            ffmpeg_command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True
-        )
-        
-        # Monitor progress
-        with tqdm(desc="Processing video") as pbar:
-            for line in process.stderr:
-                if 'time=' in line and 'bitrate=' in line:
-                    pbar.set_description("Processing video...")
-                    pbar.update(1)
-        
-        process.wait()
-        
-        if process.returncode != 0:
-            stderr_output = "".join(process.stderr.readlines()) if process.stderr else "Unknown error"
-            print("\n❌ FFmpeg processing failed.")
-            print("Stderr:", stderr_output)
-            exit()
-        
-        step_end_time = time.time()
-        print(f"✅ Video processing complete in {step_end_time - step_start_time:.2f}s.")
-        
-    except Exception as e:
-        print(f"\n❌ Processing failed: {str(e)}")
+    ffmpeg_process.stdin.close()
+    stderr_output = ffmpeg_process.stderr.read().decode()
+    ffmpeg_process.wait()
+    cap.release()
+
+    if ffmpeg_process.returncode != 0:
+        print("\n❌ FFmpeg frame processing failed.")
+        print("Stderr:", stderr_output)
         exit()
+    step_end_time = time.time()
+    print(f"✅ Video processing complete in {step_end_time - step_start_time:.2f}s.")
+
+    print("\n🔊 Step 5: Extracting audio from time-cropped video...")
+    step_start_time = time.time()
+    audio_extract_command = [
+        'ffmpeg', '-y', '-i', input_video, '-vn', '-c:a', 'aac', '-b:a', '128k', temp_audio_output
+    ]
+    try:
+        subprocess.run(audio_extract_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        step_end_time = time.time()
+        print(f"✅ Audio extracted in {step_end_time - step_start_time:.2f}s.")
+    except subprocess.CalledProcessError as e:
+        print("\n❌ Audio extraction failed.")
+        print("Stderr:", e.stderr.decode())
+        exit()
+
+    print("\n✨ Step 6: Merging video and audio...")
+    step_start_time = time.time()
+    merge_command = [
+        'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
+        '-c:v', 'copy', '-c:a', 'copy', final_output_video
+    ]
+    try:
+        subprocess.run(merge_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        step_end_time = time.time()
+        print(f"✅ Final video merged in {step_end_time - step_start_time:.2f}s.")
+    except subprocess.CalledProcessError as e:
+        print("\n❌ Final merge failed.")
+        print("Stderr:", e.stderr.decode())
+        exit()
+
+    # Clean up temp files
+    os.remove(temp_cropped_input)
+    os.remove(temp_video_output)
+    os.remove(temp_audio_output)
 
     script_end_time = time.time()
     print(f"\n🎉 All done! Final video saved to {final_output_video}")
