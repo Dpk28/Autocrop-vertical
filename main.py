@@ -1,12 +1,10 @@
 import time
 import cv2
-import scenedetect
 import subprocess
 import argparse
-from scenedetect import VideoManager, SceneManager
+from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 from ultralytics import YOLO
-import torch
 import os
 import numpy as np
 from tqdm import tqdm
@@ -68,15 +66,13 @@ def analyze_scene_content(video_path, scene_start_time, scene_end_time):
 
 
 def detect_scenes(video_path):
-    video_manager = VideoManager([video_path])
+    from scenedetect import open_video
+    video = open_video(video_path)
     scene_manager = SceneManager()
     scene_manager.add_detector(ContentDetector())
-    video_manager.set_downscale_factor()
-    video_manager.start()
-    scene_manager.detect_scenes(frame_source=video_manager)
+    scene_manager.detect_scenes(video)
     scene_list = scene_manager.get_scene_list()
-    fps = video_manager.get_framerate()
-    video_manager.release()
+    fps = video.frame_rate
     return scene_list, fps
 
 def get_enclosing_box(boxes):
@@ -129,16 +125,38 @@ def get_video_resolution(video_path):
     cap.release()
     return width, height
 
+def parse_time_to_seconds(time_str):
+    """Convert time string to seconds. Accepts HH:MM:SS format or plain seconds."""
+    if not time_str:
+        return None
+    
+    if ':' in time_str:
+        parts = time_str.split(':')
+        if len(parts) == 3:
+            hours, minutes, seconds = parts
+            return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+        elif len(parts) == 2:
+            minutes, seconds = parts
+            return int(minutes) * 60 + float(seconds)
+    else:
+        return float(time_str)
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Smartly crops a horizontal video into a vertical one.")
     parser.add_argument('-i', '--input', type=str, required=True, help="Path to the input video file.")
     parser.add_argument('-o', '--output', type=str, required=True, help="Path to the output video file.")
+    parser.add_argument('-s', '--start', type=str, help="Start time in format HH:MM:SS or seconds (e.g., '00:01:30' or '90')")
+    parser.add_argument('-e', '--end', type=str, help="End time in format HH:MM:SS or seconds (e.g., '00:03:45' or '225')")
     args = parser.parse_args()
 
     script_start_time = time.time()
 
     input_video = args.input
     final_output_video = args.output
+    
+    # Parse time range arguments
+    start_time_seconds = parse_time_to_seconds(args.start)
+    end_time_seconds = parse_time_to_seconds(args.end)
     
     # Define temporary file paths based on the output name
     base_name = os.path.splitext(final_output_video)[0]
@@ -149,14 +167,46 @@ if __name__ == '__main__':
     if os.path.exists(temp_video_output): os.remove(temp_video_output)
     if os.path.exists(temp_audio_output): os.remove(temp_audio_output)
     if os.path.exists(final_output_video): os.remove(final_output_video)
+    
+    # Display time range info if specified
+    if start_time_seconds is not None or end_time_seconds is not None:
+        print(f"🕐 Processing time range: {args.start or 'start'} to {args.end or 'end'}")
 
     print("🎬 Step 1: Detecting scenes...")
     step_start_time = time.time()
-    scenes, fps = detect_scenes(input_video)
+    all_scenes, fps = detect_scenes(input_video)
     step_end_time = time.time()
     
-    if not scenes:
+    if not all_scenes:
         print("❌ No scenes were detected. Aborting.")
+        exit()
+    
+    # Filter scenes based on time range if specified
+    scenes = []
+    for start, end in all_scenes:
+        scene_start_sec = start.get_seconds()
+        scene_end_sec = end.get_seconds()
+        
+        # Check if scene overlaps with specified time range
+        if start_time_seconds is not None and scene_end_sec < start_time_seconds:
+            continue
+        if end_time_seconds is not None and scene_start_sec > end_time_seconds:
+            continue
+            
+        # Adjust scene boundaries to time range
+        if start_time_seconds is not None and scene_start_sec < start_time_seconds:
+            # Create new timecode for adjusted start
+            from scenedetect import FrameTimecode
+            start = FrameTimecode(start_time_seconds, fps=fps)
+        if end_time_seconds is not None and scene_end_sec > end_time_seconds:
+            # Create new timecode for adjusted end
+            from scenedetect import FrameTimecode
+            end = FrameTimecode(end_time_seconds, fps=fps)
+            
+        scenes.append((start, end))
+    
+    if not scenes:
+        print("❌ No scenes found in the specified time range. Aborting.")
         exit()
     
     print(f"✅ Found {len(scenes)} scenes in {step_end_time - step_start_time:.2f}s. Here is the breakdown:")
@@ -180,10 +230,13 @@ if __name__ == '__main__':
         scenes_analysis.append({
             'start_frame': start_time.get_frames(),
             'end_frame': end_time.get_frames(),
+            'start_time': start_time,
+            'end_time': end_time,
             'analysis': analysis,
             'strategy': strategy,
             'target_box': target_box
         })
+    print(scenes_analysis)
     step_end_time = time.time()
     print(f"✅ Scene analysis complete in {step_end_time - step_start_time:.2f}s.")
 
@@ -198,6 +251,17 @@ if __name__ == '__main__':
     print("\n✂️ Step 4: Processing video frames...")
     step_start_time = time.time()
     
+    # Build FFmpeg input arguments with time range if specified
+    input_args = []
+    if start_time_seconds is not None:
+        input_args.extend(['-ss', str(start_time_seconds)])
+    input_args.extend(['-i', input_video])
+    if end_time_seconds is not None and start_time_seconds is not None:
+        duration = end_time_seconds - start_time_seconds
+        input_args.extend(['-t', str(duration)])
+    elif end_time_seconds is not None:
+        input_args.extend(['-t', str(end_time_seconds)])
+    
     command = [
         'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
         '-s', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}', '-pix_fmt', 'bgr24',
@@ -208,13 +272,28 @@ if __name__ == '__main__':
     ffmpeg_process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
     cap = cv2.VideoCapture(input_video)
+    video_fps = cap.get(cv2.CAP_PROP_FPS)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     
-    frame_number = 0
+    # Calculate frame range based on time range
+    start_frame = 0
+    end_frame = total_frames
+    
+    if start_time_seconds is not None:
+        start_frame = int(start_time_seconds * video_fps)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    
+    if end_time_seconds is not None:
+        end_frame = int(end_time_seconds * video_fps)
+    
+    # Adjust total frames for progress bar
+    frames_to_process = min(end_frame - start_frame, total_frames - start_frame)
+    
+    frame_number = start_frame
     current_scene_index = 0
     
-    with tqdm(total=total_frames, desc="Applying Plan") as pbar:
-        while cap.isOpened():
+    with tqdm(total=frames_to_process, desc="Applying Plan") as pbar:
+        while cap.isOpened() and frame_number < end_frame:
             ret, frame = cap.read()
             if not ret:
                 break
@@ -258,9 +337,18 @@ if __name__ == '__main__':
 
     print("\n🔊 Step 5: Extracting original audio...")
     step_start_time = time.time()
-    audio_extract_command = [
-        'ffmpeg', '-y', '-i', input_video, '-vn', '-acodec', 'copy', temp_audio_output
-    ]
+    
+    # Build audio extraction command with time range
+    audio_extract_command = ['ffmpeg', '-y']
+    if start_time_seconds is not None:
+        audio_extract_command.extend(['-ss', str(start_time_seconds)])
+    audio_extract_command.extend(['-i', input_video])
+    if end_time_seconds is not None and start_time_seconds is not None:
+        duration = end_time_seconds - start_time_seconds
+        audio_extract_command.extend(['-t', str(duration)])
+    elif end_time_seconds is not None:
+        audio_extract_command.extend(['-t', str(end_time_seconds)])
+    audio_extract_command.extend(['-vn', '-acodec', 'copy', temp_audio_output])
     try:
         subprocess.run(audio_extract_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         step_end_time = time.time()
