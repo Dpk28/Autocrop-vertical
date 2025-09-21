@@ -6,7 +6,6 @@ from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 from ultralytics import YOLO
 import os
-import numpy as np
 from tqdm import tqdm
 
 # --- Constants ---
@@ -141,6 +140,42 @@ def parse_time_to_seconds(time_str):
     else:
         return float(time_str)
 
+def get_global_strategy(scenes_analysis):
+    """Determine the best global strategy for the entire video."""
+    track_count = sum(1 for scene in scenes_analysis if scene['strategy'] == 'TRACK')
+    letterbox_count = len(scenes_analysis) - track_count
+    
+    if track_count > letterbox_count:
+        # Find the most common crop area for TRACK scenes
+        track_scenes = [scene for scene in scenes_analysis if scene['strategy'] == 'TRACK']
+        if track_scenes:
+            # Use the crop box from the longest scene or first scene as representative
+            return 'TRACK', track_scenes[0]['target_box']
+    
+    return 'LETTERBOX', None
+
+def build_ffmpeg_filter(scenes_analysis, original_width, original_height, output_width, output_height):
+    """Build FFmpeg video filter based on scene analysis."""
+    global_strategy, global_target_box = get_global_strategy(scenes_analysis)
+    
+    if global_strategy == 'TRACK' and global_target_box:
+        crop_box = calculate_crop_box(global_target_box, original_width, original_height)
+        x1, y1, x2, y2 = crop_box
+        crop_width = x2 - x1
+        crop_height = y2 - y1
+        
+        filter_str = f"crop={crop_width}:{crop_height}:{x1}:{y1},scale={output_width}:{output_height}"
+    else:
+        # LETTERBOX strategy
+        scale_factor = output_width / original_width
+        scaled_height = int(original_height * scale_factor)
+        pad_height = output_height - scaled_height
+        pad_top = pad_height // 2
+        
+        filter_str = f"scale={output_width}:{scaled_height},pad={output_width}:{output_height}:0:{pad_top}:black"
+    
+    return filter_str
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Smartly crops a horizontal video into a vertical one.")
     parser.add_argument('-i', '--input', type=str, required=True, help="Path to the input video file.")
@@ -158,15 +193,9 @@ if __name__ == '__main__':
     start_time_seconds = parse_time_to_seconds(args.start)
     end_time_seconds = parse_time_to_seconds(args.end)
     
-    # Define temporary file paths based on the output name
-    base_name = os.path.splitext(final_output_video)[0]
-    temp_video_output = f"{base_name}_temp_video.mp4"
-    temp_audio_output = f"{base_name}_temp_audio.aac"
-    
-    # Clean up previous temp files if they exist
-    if os.path.exists(temp_video_output): os.remove(temp_video_output)
-    if os.path.exists(temp_audio_output): os.remove(temp_audio_output)
-    if os.path.exists(final_output_video): os.remove(final_output_video)
+    # Clean up previous output file if it exists
+    if os.path.exists(final_output_video): 
+        os.remove(final_output_video)
     
     # Display time range info if specified
     if start_time_seconds is not None or end_time_seconds is not None:
@@ -248,134 +277,73 @@ if __name__ == '__main__':
         end_time = scenes[i][1].get_timecode()
         print(f"  - Scene {i+1} ({start_time} -> {end_time}): Found {num_people} person(s). Strategy: {strategy}")
 
-    print("\n✂️ Step 4: Processing video frames...")
+    print("\n🎯 Step 4: Determining global processing strategy...")
+    global_strategy, global_target_box = get_global_strategy(scenes_analysis)
+    print(f"✅ Using global strategy: {global_strategy}")
+    
+    print("\n✂️ Step 5: Processing video with FFmpeg (maintains perfect audio sync)...")
     step_start_time = time.time()
     
-    # Build FFmpeg input arguments with time range if specified
-    input_args = []
+    # Build video filter based on analysis
+    video_filter = build_ffmpeg_filter(scenes_analysis, original_width, original_height, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    
+    # Build FFmpeg command with time range and audio sync
+    ffmpeg_command = ['ffmpeg', '-y']
+    
+    # Add time range if specified
     if start_time_seconds is not None:
-        input_args.extend(['-ss', str(start_time_seconds)])
-    input_args.extend(['-i', input_video])
+        ffmpeg_command.extend(['-ss', str(start_time_seconds)])
+    
+    ffmpeg_command.extend(['-i', input_video])
+    
     if end_time_seconds is not None and start_time_seconds is not None:
         duration = end_time_seconds - start_time_seconds
-        input_args.extend(['-t', str(duration)])
+        ffmpeg_command.extend(['-t', str(duration)])
     elif end_time_seconds is not None:
-        input_args.extend(['-t', str(end_time_seconds)])
+        ffmpeg_command.extend(['-t', str(end_time_seconds)])
     
-    command = [
-        'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
-        '-s', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}', '-pix_fmt', 'bgr24',
-        '-r', str(fps), '-i', '-', '-c:v', 'libx264',
-        '-preset', 'fast', '-crf', '23', '-an', temp_video_output
-    ]
-
-    ffmpeg_process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
-    cap = cv2.VideoCapture(input_video)
-    video_fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    # Add video processing with filter
+    ffmpeg_command.extend([
+        '-vf', video_filter,
+        '-c:v', 'libx264',
+        '-preset', 'fast',
+        '-crf', '23',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-b:a', '192k',
+        final_output_video
+    ])
     
-    # Calculate frame range based on time range
-    start_frame = 0
-    end_frame = total_frames
-    
-    if start_time_seconds is not None:
-        start_frame = int(start_time_seconds * video_fps)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-    
-    if end_time_seconds is not None:
-        end_frame = int(end_time_seconds * video_fps)
-    
-    # Adjust total frames for progress bar
-    frames_to_process = min(end_frame - start_frame, total_frames - start_frame)
-    
-    frame_number = start_frame
-    current_scene_index = 0
-    
-    with tqdm(total=frames_to_process, desc="Applying Plan") as pbar:
-        while cap.isOpened() and frame_number < end_frame:
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            if current_scene_index < len(scenes_analysis) - 1 and \
-               frame_number >= scenes_analysis[current_scene_index + 1]['start_frame']:
-                current_scene_index += 1
-
-            scene_data = scenes_analysis[current_scene_index]
-            strategy = scene_data['strategy']
-            target_box = scene_data['target_box']
-
-            if strategy == 'TRACK':
-                crop_box = calculate_crop_box(target_box, original_width, original_height)
-                processed_frame = frame[crop_box[1]:crop_box[3], crop_box[0]:crop_box[2]]
-                output_frame = cv2.resize(processed_frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT))
-            else: # LETTERBOX
-                scale_factor = OUTPUT_WIDTH / original_width
-                scaled_height = int(original_height * scale_factor)
-                scaled_frame = cv2.resize(frame, (OUTPUT_WIDTH, scaled_height))
-                
-                output_frame = np.zeros((OUTPUT_HEIGHT, OUTPUT_WIDTH, 3), dtype=np.uint8)
-                y_offset = (OUTPUT_HEIGHT - scaled_height) // 2
-                output_frame[y_offset:y_offset + scaled_height, :] = scaled_frame
-            
-            ffmpeg_process.stdin.write(output_frame.tobytes())
-            frame_number += 1
-            pbar.update(1)
-    
-    ffmpeg_process.stdin.close()
-    stderr_output = ffmpeg_process.stderr.read().decode()
-    ffmpeg_process.wait()
-    cap.release()
-
-    if ffmpeg_process.returncode != 0:
-        print("\n❌ FFmpeg frame processing failed.")
-        print("Stderr:", stderr_output)
-        exit()
-    step_end_time = time.time()
-    print(f"✅ Video processing complete in {step_end_time - step_start_time:.2f}s.")
-
-    print("\n🔊 Step 5: Extracting original audio...")
-    step_start_time = time.time()
-    
-    # Build audio extraction command with time range
-    audio_extract_command = ['ffmpeg', '-y']
-    if start_time_seconds is not None:
-        audio_extract_command.extend(['-ss', str(start_time_seconds)])
-    audio_extract_command.extend(['-i', input_video])
-    if end_time_seconds is not None and start_time_seconds is not None:
-        duration = end_time_seconds - start_time_seconds
-        audio_extract_command.extend(['-t', str(duration)])
-    elif end_time_seconds is not None:
-        audio_extract_command.extend(['-t', str(end_time_seconds)])
-    audio_extract_command.extend(['-vn', '-acodec', 'copy', temp_audio_output])
     try:
-        subprocess.run(audio_extract_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # Run FFmpeg with progress monitoring
+        process = subprocess.Popen(
+            ffmpeg_command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True
+        )
+        
+        # Monitor progress
+        with tqdm(desc="Processing video") as pbar:
+            for line in process.stderr:
+                if 'time=' in line and 'bitrate=' in line:
+                    pbar.set_description("Processing video...")
+                    pbar.update(1)
+        
+        process.wait()
+        
+        if process.returncode != 0:
+            stderr_output = "".join(process.stderr.readlines()) if process.stderr else "Unknown error"
+            print("\n❌ FFmpeg processing failed.")
+            print("Stderr:", stderr_output)
+            exit()
+        
         step_end_time = time.time()
-        print(f"✅ Audio extracted in {step_end_time - step_start_time:.2f}s.")
-    except subprocess.CalledProcessError as e:
-        print("\n❌ Audio extraction failed.")
-        print("Stderr:", e.stderr.decode())
+        print(f"✅ Video processing complete in {step_end_time - step_start_time:.2f}s.")
+        
+    except Exception as e:
+        print(f"\n❌ Processing failed: {str(e)}")
         exit()
-
-    print("\n✨ Step 6: Merging video and audio...")
-    step_start_time = time.time()
-    merge_command = [
-        'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
-        '-c:v', 'copy', '-c:a', 'copy', final_output_video
-    ]
-    try:
-        subprocess.run(merge_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        step_end_time = time.time()
-        print(f"✅ Final video merged in {step_end_time - step_start_time:.2f}s.")
-    except subprocess.CalledProcessError as e:
-        print("\n❌ Final merge failed.")
-        print("Stderr:", e.stderr.decode())
-        exit()
-
-    # Clean up temp files
-    os.remove(temp_video_output)
-    os.remove(temp_audio_output)
 
     script_end_time = time.time()
     print(f"\n🎉 All done! Final video saved to {final_output_video}")
