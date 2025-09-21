@@ -1,12 +1,10 @@
 import time
 import cv2
-import scenedetect
 import subprocess
 import argparse
-from scenedetect import VideoManager, SceneManager
+from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 from ultralytics import YOLO
-import torch
 import os
 import numpy as np
 from tqdm import tqdm
@@ -54,11 +52,26 @@ def analyze_scene_content(video_path, scene_start_time, scene_end_time):
                 person_box = [x1, y1, x2, y2]
                 
                 person_roi_gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-                faces = face_cascade.detectMultiScale(person_roi_gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+                faces = face_cascade.detectMultiScale(
+                    person_roi_gray, 
+                    scaleFactor=1.05,  # More sensitive scaling
+                    minNeighbors=3,    # Lower neighbor requirement for better detection
+                    minSize=(20, 20),  # Smaller minimum size
+                    maxSize=(300, 300), # Maximum size limit
+                    flags=cv2.CASCADE_SCALE_IMAGE
+                )
                 
                 face_box = None
                 if len(faces) > 0:
-                    fx, fy, fw, fh = faces[0]
+                    # If multiple faces, use the largest one (most likely to be the main subject)
+                    if len(faces) > 1:
+                        areas = [w * h for _, _, w, h in faces]
+                        largest_face_idx = areas.index(max(areas))
+                        fx, fy, fw, fh = faces[largest_face_idx]
+                    else:
+                        fx, fy, fw, fh = faces[0]
+                    
+                    # Convert relative coordinates to absolute frame coordinates
                     face_box = [x1 + fx, y1 + fy, x1 + fx + fw, y1 + fy + fh]
 
                 detected_objects.append({'person_box': person_box, 'face_box': face_box})
@@ -68,15 +81,12 @@ def analyze_scene_content(video_path, scene_start_time, scene_end_time):
 
 
 def detect_scenes(video_path):
-    video_manager = VideoManager([video_path])
+    video = open_video(video_path)
     scene_manager = SceneManager()
     scene_manager.add_detector(ContentDetector())
-    video_manager.set_downscale_factor()
-    video_manager.start()
-    scene_manager.detect_scenes(frame_source=video_manager)
+    scene_manager.detect_scenes(video=video)
     scene_list = scene_manager.get_scene_list()
-    fps = video_manager.get_framerate()
-    video_manager.release()
+    fps = video.frame_rate
     return scene_list, fps
 
 def get_enclosing_box(boxes):
@@ -88,37 +98,115 @@ def get_enclosing_box(boxes):
     max_y = max(box[3] for box in boxes)
     return [min_x, min_y, max_x, max_y]
 
+def get_optimal_target_box(scene_analysis):
+    """
+    Select the best target box for cropping, prioritizing faces and ensuring full visibility.
+    """
+    if not scene_analysis:
+        return None
+    
+    # For single person, always prioritize face if detected
+    if len(scene_analysis) == 1:
+        person_data = scene_analysis[0]
+        face_box = person_data['face_box']
+        person_box = person_data['person_box']
+        
+        if face_box:
+            # Always use face box for single person - crop calculation will handle boundaries
+            return face_box
+        else:
+            return person_box
+    
+    # For multiple people, check if we can focus on faces
+    faces_detected = [obj for obj in scene_analysis if obj['face_box'] is not None]
+    
+    if len(faces_detected) == 1:
+        # Single face among multiple people - focus on the face
+        return faces_detected[0]['face_box']
+    elif len(faces_detected) > 1:
+        # Multiple faces - create encompassing box around all faces
+        face_boxes = [obj['face_box'] for obj in faces_detected]
+        return get_enclosing_box(face_boxes)
+    else:
+        # No faces detected - use person boxes
+        person_boxes = [obj['person_box'] for obj in scene_analysis]
+        return get_enclosing_box(person_boxes)
+
 def decide_cropping_strategy(scene_analysis, frame_height):
     num_people = len(scene_analysis)
     if num_people == 0:
         return 'LETTERBOX', None
-    if num_people == 1:
-        target_box = scene_analysis[0]['face_box'] or scene_analysis[0]['person_box']
-        return 'TRACK', target_box
-    person_boxes = [obj['person_box'] for obj in scene_analysis]
-    group_box = get_enclosing_box(person_boxes)
-    group_width = group_box[2] - group_box[0]
+    
+    target_box = get_optimal_target_box(scene_analysis)
+    if not target_box:
+        return 'LETTERBOX', None
+    
+    # Check if target fits in crop width
+    target_width = target_box[2] - target_box[0]
     max_width_for_crop = frame_height * ASPECT_RATIO
-    if group_width < max_width_for_crop:
-        return 'TRACK', group_box
+    
+    if target_width < max_width_for_crop:
+        return 'TRACK', target_box
     else:
         return 'LETTERBOX', None
 
 def calculate_crop_box(target_box, frame_width, frame_height):
+    """
+    Calculate crop box ensuring the target is perfectly centered in the final crop.
+    """
+    # Calculate target center
     target_center_x = (target_box[0] + target_box[2]) / 2
+    
+    # Calculate crop dimensions
     crop_height = frame_height
     crop_width = int(crop_height * ASPECT_RATIO)
-    x1 = int(target_center_x - crop_width / 2)
-    y1 = 0
-    x2 = int(target_center_x + crop_width / 2)
-    y2 = frame_height
+    
+    # Ensure crop width is even for video encoding compatibility
+    if crop_width % 2 != 0:
+        crop_width += 1
+    
+    # Calculate ideal crop boundaries centered on target
+    half_crop_width = crop_width / 2
+    ideal_x1 = target_center_x - half_crop_width
+    ideal_x2 = target_center_x + half_crop_width
+    
+    # Adjust for frame boundaries while keeping target centered
+    x1 = ideal_x1
+    x2 = ideal_x2
+    
+    # If crop goes beyond left boundary
     if x1 < 0:
         x1 = 0
         x2 = crop_width
+    
+    # If crop goes beyond right boundary
     if x2 > frame_width:
         x2 = frame_width
         x1 = frame_width - crop_width
-    return x1, y1, x2, y2
+    
+    # Ensure we don't go negative after right boundary adjustment
+    if x1 < 0:
+        x1 = 0
+        x2 = min(frame_width, crop_width)
+    
+    # Final verification: ensure target is fully within crop bounds
+    target_left = target_box[0]
+    target_right = target_box[2]
+    
+    # If target extends beyond crop, recenter on target
+    if target_left < x1 or target_right > x2:
+        # Use target center as absolute priority
+        x1 = max(0, target_center_x - half_crop_width)
+        x2 = min(frame_width, target_center_x + half_crop_width)
+        
+        # Adjust if we hit boundaries
+        if x2 - x1 < crop_width:
+            if x1 == 0:
+                x2 = min(frame_width, crop_width)
+            elif x2 == frame_width:
+                x1 = max(0, frame_width - crop_width)
+    
+    return int(x1), 0, int(x2), frame_height
 
 def get_video_resolution(video_path):
     cap = cv2.VideoCapture(video_path)
@@ -133,22 +221,47 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Smartly crops a horizontal video into a vertical one.")
     parser.add_argument('-i', '--input', type=str, required=True, help="Path to the input video file.")
     parser.add_argument('-o', '--output', type=str, required=True, help="Path to the output video file.")
+    parser.add_argument('-s', '--start', type=str, required=True, help="Start time in format HH:MM:SS or seconds.")
+    parser.add_argument('-e', '--end', type=str, required=True, help="End time in format HH:MM:SS or seconds.")
     args = parser.parse_args()
 
     script_start_time = time.time()
 
     input_video = args.input
     final_output_video = args.output
+    start_time = args.start
+    end_time = args.end
     
     # Define temporary file paths based on the output name
     base_name = os.path.splitext(final_output_video)[0]
+    temp_cropped_input = f"{base_name}_temp_input.mp4"
     temp_video_output = f"{base_name}_temp_video.mp4"
     temp_audio_output = f"{base_name}_temp_audio.aac"
     
     # Clean up previous temp files if they exist
+    if os.path.exists(temp_cropped_input): os.remove(temp_cropped_input)
     if os.path.exists(temp_video_output): os.remove(temp_video_output)
     if os.path.exists(temp_audio_output): os.remove(temp_audio_output)
     if os.path.exists(final_output_video): os.remove(final_output_video)
+
+    # Extract the specified time range from the original video
+    print(f"🎬 Step 0: Extracting time range {start_time} to {end_time}...")
+    step_start_time = time.time()
+    extract_command = [
+        'ffmpeg', '-y', '-ss', start_time, '-i', input_video, '-to', end_time,
+        '-c:v', 'libx264', '-c:a', 'aac', '-avoid_negative_ts', 'make_zero',
+        temp_cropped_input
+    ]
+    try:
+        subprocess.run(extract_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        step_end_time = time.time()
+        print(f"✅ Time range extracted in {step_end_time - step_start_time:.2f}s.")
+        # Use the extracted video as input for the rest of the processing
+        input_video = temp_cropped_input
+    except subprocess.CalledProcessError as e:
+        print("\n❌ Time range extraction failed.")
+        print("Stderr:", e.stderr.decode())
+        exit()
 
     print("🎬 Step 1: Detecting scenes...")
     step_start_time = time.time()
@@ -236,8 +349,15 @@ if __name__ == '__main__':
                 scaled_height = int(original_height * scale_factor)
                 scaled_frame = cv2.resize(frame, (OUTPUT_WIDTH, scaled_height))
                 
-                output_frame = np.zeros((OUTPUT_HEIGHT, OUTPUT_WIDTH, 3), dtype=np.uint8)
+                # Create blurred background to fill empty space
+                blur_background = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT))
+                blur_background = cv2.GaussianBlur(blur_background, (151, 151), 0)
+                
+                # Create output frame with blurred background
+                output_frame = blur_background.copy()
                 y_offset = (OUTPUT_HEIGHT - scaled_height) // 2
+                
+                # Place the scaled frame on top of the blurred background
                 output_frame[y_offset:y_offset + scaled_height, :] = scaled_frame
             
             ffmpeg_process.stdin.write(output_frame.tobytes())
@@ -256,10 +376,10 @@ if __name__ == '__main__':
     step_end_time = time.time()
     print(f"✅ Video processing complete in {step_end_time - step_start_time:.2f}s.")
 
-    print("\n🔊 Step 5: Extracting original audio...")
+    print("\n🔊 Step 5: Extracting audio from time-cropped video...")
     step_start_time = time.time()
     audio_extract_command = [
-        'ffmpeg', '-y', '-i', input_video, '-vn', '-acodec', 'copy', temp_audio_output
+        'ffmpeg', '-y', '-i', input_video, '-vn', '-c:a', 'aac', '-b:a', '128k', temp_audio_output
     ]
     try:
         subprocess.run(audio_extract_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -286,6 +406,7 @@ if __name__ == '__main__':
         exit()
 
     # Clean up temp files
+    os.remove(temp_cropped_input)
     os.remove(temp_video_output)
     os.remove(temp_audio_output)
 
