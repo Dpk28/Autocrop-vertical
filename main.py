@@ -65,7 +65,7 @@ def analyze_scene_content(video_path, scene_start_time, scene_end_time):
                 if len(faces) > 0:
                     # If multiple faces, use the largest one (most likely to be the main subject)
                     if len(faces) > 1:
-                        areas = [w * h for x, y, w, h in faces]
+                        areas = [w * h for _, _, w, h in faces]
                         largest_face_idx = areas.index(max(areas))
                         fx, fy, fw, fh = faces[largest_face_idx]
                     else:
@@ -349,8 +349,15 @@ if __name__ == '__main__':
                 scaled_height = int(original_height * scale_factor)
                 scaled_frame = cv2.resize(frame, (OUTPUT_WIDTH, scaled_height))
                 
-                output_frame = np.zeros((OUTPUT_HEIGHT, OUTPUT_WIDTH, 3), dtype=np.uint8)
+                # Create blurred background to fill empty space
+                blur_background = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT))
+                blur_background = cv2.GaussianBlur(blur_background, (151, 151), 0)
+                
+                # Create output frame with blurred background
+                output_frame = blur_background.copy()
                 y_offset = (OUTPUT_HEIGHT - scaled_height) // 2
+                
+                # Place the scaled frame on top of the blurred background
                 output_frame[y_offset:y_offset + scaled_height, :] = scaled_frame
             
             ffmpeg_process.stdin.write(output_frame.tobytes())
